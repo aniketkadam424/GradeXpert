@@ -10,12 +10,10 @@ const COLUMN_HEADER_ROW = 7;
 const MAX_MARKS_ROW = 8;
 const STUDENT_START_ROW = 9;
 const SUBJECT_UA_CODES = { termWork: 'TW', oral: 'OR', practical: 'PR' };
-const FORMAT_OPTIONS = [
-  { id: 'term-work', title: 'Only Term Work', components: [{ key: 'termWork', label: 'Term Work', shortLabel: 'TW' }] },
-  { id: 'oral', title: 'Only Oral', components: [{ key: 'oral', label: 'Oral', shortLabel: 'Oral' }] },
-  { id: 'oral-term-work', title: 'Oral + Term Work', components: [{ key: 'oral', label: 'Oral', shortLabel: 'Oral' }, { key: 'termWork', label: 'Term Work', shortLabel: 'TW' }] },
-  { id: 'practical', title: 'Only Practical', components: [{ key: 'practical', label: 'Practical', shortLabel: 'Practical' }] },
-  { id: 'practical-term-work', title: 'Practical + Term Work', components: [{ key: 'practical', label: 'Practical', shortLabel: 'Practical' }, { key: 'termWork', label: 'Term Work', shortLabel: 'TW' }] }
+const UA_COMPONENTS = [
+  { key: 'oral', label: 'Oral', shortLabel: 'Oral' },
+  { key: 'practical', label: 'Practical', shortLabel: 'Practical' },
+  { key: 'termWork', label: 'Term Work', shortLabel: 'TW' }
 ];
 const INITIAL_LEVELS = [
   { targetedMarks: 4, targetedStudents: 90 },
@@ -396,7 +394,6 @@ function calculateResults(records, configuration) {
 }
 
 export default function COAttainment({ subjectMetadata = null, institutionName = '', departmentName = '' }) {
-  const [formatId, setFormatId] = useState('');
   const [coCount, setCoCount] = useState(3);
   const nextAssignmentId = useRef(9);
   const [assignmentsByCo, setAssignmentsByCo] = useState(() => [
@@ -416,14 +413,22 @@ export default function COAttainment({ subjectMetadata = null, institutionName =
   const [isGenerating, setIsGenerating] = useState(false);
   const [isCalculating, setIsCalculating] = useState(false);
 
-  const format = FORMAT_OPTIONS.find((option) => option.id === formatId);
   const matchingSubjectMetadata = subjectMetadata?.subjectCode === subjectCode.trim() ? subjectMetadata : null;
+  const format = useMemo(() => {
+    const known = UA_COMPONENTS.filter(component => matchingSubjectMetadata?.components?.[component.key]);
+    const components = known.length ? known : UA_COMPONENTS.filter(component => component.key === 'termWork');
+    return {
+      components,
+      id: components.map(c => c.key === 'termWork' ? 'term-work' : c.key).join('-'),
+      title: components.map(c => c.label).join(' + ')
+    };
+  }, [matchingSubjectMetadata]);
   const safeCoCount = Number.isInteger(Number(coCount)) && Number(coCount) > 0
     ? Math.min(20, Number(coCount))
     : 0;
   const coNumbers = useMemo(() => Array.from({ length: safeCoCount }, (_, index) => index + 1), [safeCoCount]);
   const configuration = useMemo(
-    () => format ? makeConfiguration(
+    () => makeConfiguration(
       format,
       assignmentsByCo.slice(0, safeCoCount),
       subjectCode.trim(),
@@ -431,7 +436,7 @@ export default function COAttainment({ subjectMetadata = null, institutionName =
       levels,
       weights,
       { institutionName, departmentName }
-    ) : null,
+    ),
     [format, safeCoCount, assignmentsByCo, subjectCode, matchingSubjectMetadata, levels, weights, institutionName, departmentName]
   );
   const weightTotal = Math.round((Number(weights.ia) + Number(weights.ua)) * 100) / 100;
@@ -442,7 +447,6 @@ export default function COAttainment({ subjectMetadata = null, institutionName =
       issues.push('Configure between 1 and 20 course outcomes.');
     }
     if (!subjectCode.trim()) issues.push('Enter a subject code.');
-    if (!format) issues.push('Select an assessment format.');
     assignmentsByCo.slice(0, safeCoCount).forEach((assignments, index) => {
       const co = index + 1;
       if (assignments.length < 1) issues.push(`CO${co} must have at least one assignment.`);
@@ -452,7 +456,7 @@ export default function COAttainment({ subjectMetadata = null, institutionName =
         issues.push(`CO${co} assignment names must be unique.`);
       }
     });
-    format?.components.forEach((component) => {
+    format.components.forEach((component) => {
       const maxMarks = matchingSubjectMetadata?.components?.[component.key]?.maxMarks;
       if (maxMarks !== undefined && (!Number.isFinite(Number(maxMarks)) || Number(maxMarks) <= 0)) {
         issues.push(`${component.label} maximum marks returned for subject ${subjectCode} are invalid.`);
@@ -596,7 +600,7 @@ export default function COAttainment({ subjectMetadata = null, institutionName =
       </div>
 
       <div className="att-workflow" aria-label="CO Attainment workflow">
-        {['Subject', 'Format', 'COs & Assignments', 'Level Targets', 'Weightage', 'Generate Excel', 'Upload & Calculate', 'Results'].map((step, index) => (
+        {['Subject', 'COs & Assignments', 'Level Targets', 'Weightage', 'Generate Excel', 'Upload & Calculate', 'Results'].map((step, index) => (
           <div className="att-workflow-step" key={step}>
             <span>{index + 1}</span><strong>{step}</strong>
           </div>
@@ -613,26 +617,13 @@ export default function COAttainment({ subjectMetadata = null, institutionName =
           <div className={`att-subject-lookup ${matchingSubjectMetadata ? 'is-available' : ''}`} role="status">
             {matchingSubjectMetadata
               ? `Subject information found: ${matchingSubjectMetadata.subjectName || subjectCode}${format ? ` · ${format.components.map((component) => `${component.label}: ${matchingSubjectMetadata.components?.[component.key]?.maxMarks ?? 'SPPU maximum unavailable'}`).join(' · ')}` : ''}`
-              : 'SPPU subject lookup is not connected in this project yet. UA maximum marks will be labeled as unavailable in the template until subject metadata is supplied.'}
+              : 'The workbook uses Term Work when subject component data is unavailable. The maximum is marked as unavailable.'}
           </div>
         </div>
       </section>
 
       <section className="att-panel">
-        <StepHeading number={2} title="Select Assessment Format" detail="Choose the UA assessment components included in your Excel template." />
-        <div className="att-format-grid">
-          {FORMAT_OPTIONS.map((option) => (
-            <label className={`att-format-card ${formatId === option.id ? 'is-selected' : ''}`} key={option.id}>
-              <input type="radio" name="assessment-format" value={option.id} checked={formatId === option.id} onChange={() => setFormatId(option.id)} />
-              <span className="att-radio-mark" aria-hidden="true" />
-              <span><strong>{option.title}</strong><small>{option.components.map((component) => component.label).join(' + ')} marks</small></span>
-            </label>
-          ))}
-        </div>
-      </section>
-
-      <section className="att-panel">
-        <StepHeading number={3} title="CO Configuration & Assignments" detail="Set the number of course outcomes and how many assignments map to each one. Assignment maximum marks are fixed at 10." />
+        <StepHeading number={2} title="CO Configuration & Assignments" detail="Set the number of course outcomes and how many assignments map to each one. Assignment maximum marks are fixed at 10." />
         <label className="att-field att-co-count-field">
           <span>Number of COs</span>
           <input aria-label="Number of COs" type="number" min="1" max="20" step="1" value={coCount} onChange={(event) => updateCoCount(event.target.value)} />
@@ -670,7 +661,7 @@ export default function COAttainment({ subjectMetadata = null, institutionName =
       </section>
 
       <section className="att-panel">
-        <StepHeading number={4} title="CO Attainment Level Configuration" detail="Set the marks threshold and percentage of students targeted at each level. Multipliers are fixed." />
+        <StepHeading number={3} title="CO Attainment Level Configuration" detail="Set the marks threshold and percentage of students targeted at each level. Multipliers are fixed." />
         <div className="att-level-grid">
           {levels.map((level, index) => (
             <div className={`att-level-card att-level-${index + 1}`} key={index}>
@@ -689,7 +680,7 @@ export default function COAttainment({ subjectMetadata = null, institutionName =
       </section>
 
       <section className="att-panel">
-        <StepHeading number={5} title="Attainment Weightage" detail="IA uses the configured CO assignment marks; UA uses the selected SPPU components. The weights must total 100%." />
+        <StepHeading number={4} title="Attainment Weightage" detail="IA uses the configured CO assignment marks; UA uses the subject’s UA components. The weights must total 100%." />
         <div className="att-weight-config">
           <label className="att-field">
             <span>IA Weight (%)</span>
@@ -708,9 +699,9 @@ export default function COAttainment({ subjectMetadata = null, institutionName =
       </section>
 
       <section className="att-panel">
-        <StepHeading number={6} title="Generate Excel Sheet" detail="The workbook uses an academic ledger layout with dynamic CO assignment groups and selected UA components." />
+        <StepHeading number={5} title="Generate Excel Sheet" detail="The workbook uses an academic ledger layout with dynamic CO assignment groups and subject UA components." />
         <p className="att-instruction">Download the Excel sheet, enter the student information and marks, save the file, and upload the completed file for CO attainment calculation.</p>
-        {configurationIssues.length > 0 && <p className="att-inline-note">Complete the subject, format, CO, assignment, level target, and weightage fields before generating.</p>}
+        {configurationIssues.length > 0 && <p className="att-inline-note">Complete the subject, CO, assignment, level target, and weightage fields before generating.</p>}
         <button type="button" className="att-primary-button" onClick={generateExcel} disabled={isGenerating}>
           {isGenerating ? 'Generating…' : 'Generate Excel Sheet'}
         </button>
@@ -720,7 +711,7 @@ export default function COAttainment({ subjectMetadata = null, institutionName =
       </section>
 
       <section className="att-panel">
-        <StepHeading number={7} title="Upload Completed Excel" detail="Upload the completed workbook generated for this configuration. Student marks are read from the uploaded Excel file." />
+        <StepHeading number={6} title="Upload Completed Excel" detail="Upload the completed workbook generated for this configuration. Student marks are read from the uploaded Excel file." />
         <div className="att-upload-row">
           <label className={`att-upload-control ${!configurationIsCurrent ? 'is-disabled' : ''}`}>
             <input type="file" accept=".xlsx" aria-label="Choose completed Excel file" disabled={!configurationIsCurrent} onChange={(event) => { setSelectedFile(event.target.files?.[0] || null); setResults(null); setErrorMessage(''); setSuccessMessage(''); }} />
@@ -738,7 +729,7 @@ export default function COAttainment({ subjectMetadata = null, institutionName =
       {successMessage && <div className="att-success-message" role="status">{successMessage}</div>}
 
       <section className="att-panel att-results-panel">
-        <StepHeading number={8} title="Final CO Attainment Results" detail="Final results are shown after the uploaded workbook has been validated and calculated." />
+        <StepHeading number={7} title="Final CO Attainment Results" detail="Final results are shown after the uploaded workbook has been validated and calculated." />
         {!visibleResults ? (
           <p className="att-empty-hint">Complete the workflow and calculate attainment to view the final results.</p>
         ) : (

@@ -1,6 +1,43 @@
 import React, { Fragment, useState } from 'react';
 import { exportRankings, reportNames, subjectLabel } from './ledgerReports.js';
 
+const initialRows = 20;
+
+function ListToggle({ count, open, onToggle, tableId }) {
+  if (count <= initialRows) return null;
+  return <button type="button" className="btn btn-secondary ranking-toggle" aria-controls={tableId}
+    aria-expanded={open} onClick={onToggle}>{open ? 'Show less' : `Show more (${count - initialRows})`}</button>;
+}
+
+function matchingStudents(students, query) {
+  const term = query.trim().toLowerCase();
+  return students.map((student, i) => ({ ...student, rank: i + 1 }))
+    .filter(s => s.name.toLowerCase().includes(term) || s.seat_no.toLowerCase().includes(term));
+}
+
+export function MeritRanking({ students }) {
+  const [query, search] = useState('');
+  const [open, setOpen] = useState(false);
+  const rows = matchingStudents(students, query);
+  return <section className="panel">
+    <div className="panel-header"><h2>Merit List (Academic Rankings)</h2>
+      <input className="search-input" aria-label="Search merit list" placeholder="Search name or seat number"
+        value={query} onChange={e => { search(e.target.value); setOpen(false); }} />
+    </div>
+    <div className="table-responsive"><table id="overall-merit"><thead><tr>
+      <th>Rank</th><th>Seat No</th><th>Student Name</th><th>Department</th><th>SGPA</th><th>Status</th>
+    </tr></thead><tbody>
+      {(open ? rows : rows.slice(0, initialRows)).map(s => <tr key={s.seat_no}>
+        <td><strong>#{s.rank}</strong></td><td>{s.seat_no}</td><td><strong>{s.name}</strong></td><td>{s.branch}</td>
+        <td><span className="badge-sgpa">{s.sgpa ?? '—'}</span></td>
+        <td><span className={`badge-status ${s.status === 'Pass' ? 'badge-pass' : s.status === 'Fail' ? 'badge-fail' : ''}`}>{s.status}</span></td>
+      </tr>)}
+      {!rows.length && <tr><td colSpan={6}>No matching merit records.</td></tr>}
+    </tbody></table></div>
+    <ListToggle count={rows.length} open={open} tableId="overall-merit" onToggle={() => setOpen(!open)} />
+  </section>;
+}
+
 export function SubjectRankings({ subjects, failuresOnly = false }) {
   const [selectedId, select] = useState(null);
   const subject = subjects.find(s => s.id === selectedId);
@@ -11,7 +48,8 @@ export function SubjectRankings({ subjects, failuresOnly = false }) {
     <div className="subject-picker">
       {subjects.map(s => <button type="button" key={s.id} aria-pressed={s.id === selectedId}
         className="btn btn-secondary btn-small" onClick={() => select(s.id)}>
-        {subjectLabel(s)}{subjects.some(other => other.id !== s.id && other.code === s.code && other.name === s.name) && ` · ${s.branch}`}
+        <strong>{s.name}</strong>
+        <small>{[s.code, subjects.some(other => other.id !== s.id && other.code === s.code && other.name === s.name) && s.branch].filter(Boolean).join(' · ')}</small>
       </button>)}
     </div>
     {!subject && <p className="empty-state">{subjects.length ? 'Select a subject to view its students.' : 'No subject records are available.'}</p>}
@@ -31,17 +69,16 @@ export function SubjectRankings({ subjects, failuresOnly = false }) {
 export function FailedRanking({ students }) {
   const [expanded, expand] = useState(null);
   const [query, search] = useState('');
-  const term = query.trim().toLowerCase();
-  const rows = students.map((student, i) => ({ ...student, rank: i + 1 }))
-    .filter(s => s.name.toLowerCase().includes(term) || s.seat_no.toLowerCase().includes(term));
+  const [open, setOpen] = useState(false);
+  const rows = matchingStudents(students, query);
   return <section className="panel">
     <div className="panel-header"><h2>Students ranked by failed subjects</h2>
-      <input className="search-input" aria-label="Search failed students" placeholder="Search name or seat number" value={query} onChange={e => search(e.target.value)} />
+      <input className="search-input" aria-label="Search failed students" placeholder="Search name or seat number" value={query} onChange={e => { search(e.target.value); setOpen(false); }} />
     </div>
-    <div className="table-responsive"><table><thead><tr>
+    <div className="table-responsive"><table id="overall-failed"><thead><tr>
       <th>Rank</th><th>Student</th><th>Seat number</th><th>Subjects failed</th>
     </tr></thead><tbody>
-      {rows.map(s => <Fragment key={s.seat_no}>
+      {(open ? rows : rows.slice(0, initialRows)).map(s => <Fragment key={s.seat_no}>
         <tr><td>{s.rank}</td><td><button className="student-link" aria-expanded={expanded === s.seat_no}
           onClick={() => expand(expanded === s.seat_no ? null : s.seat_no)}>{s.name}</button></td>
           <td>{s.seat_no}</td><td>{s.subjects.length}</td></tr>
@@ -49,8 +86,9 @@ export function FailedRanking({ students }) {
           <ul>{s.subjects.map((sub, i) => <li key={i}>{subjectLabel(sub)}</li>)}</ul>
         </td></tr>}
       </Fragment>)}
-      {!rows.length && <tr><td colSpan={4}>{term ? 'No matching students.' : 'No recorded F grades in this ledger.'}</td></tr>}
+      {!rows.length && <tr><td colSpan={4}>{query.trim() ? 'No matching students.' : 'No recorded F grades in this ledger.'}</td></tr>}
     </tbody></table></div>
+    <ListToggle count={rows.length} open={open} tableId="overall-failed" onToggle={() => setOpen(!open)} />
   </section>;
 }
 

@@ -4,10 +4,20 @@ import {
   ResponsiveContainer, LineChart, Line, LabelList,
   ComposedChart
 } from 'recharts';
-import { SubjectRankings, FailedRanking, LedgerReports } from './LedgerRankings.jsx';
+import { MeritRanking, SubjectRankings, FailedRanking, LedgerReports } from './LedgerRankings.jsx';
 import COAttainment from './COAttainment.jsx';
 
 const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:5001/api';
+
+const navigation = [
+  ['dashboard', 'Dashboard', 'M3 3h7v8H3z M14 3h7v5h-7z M3 15h7v6H3z M14 12h7v9h-7z'],
+  ['upload', 'Upload Ledger', 'M12 15V3m-5 5 5-5 5 5 M4 15v5h16v-5'],
+  ['merit', 'Merit List', 'M7 3h10v5a5 5 0 0 1-10 0z M7 5H3v2a4 4 0 0 0 5 4m9-6h4v2a4 4 0 0 1-5 4m-4 2v5m-4 3h8'],
+  ['failed', 'Failed Students', 'M12 3 2 20h20z M12 9v5m0 3v.1'],
+  ['reports', 'Reports', 'M5 3h9l5 5v13H5z M14 3v6h5 M8 13h8m-8 4h6'],
+  ['history', 'History Logs', 'M3 10a9 9 0 1 1 1 7 M3 4v6h6 M12 7v5l3 2'],
+  ['attainment', 'CO Attainment', 'm2 9 10-5 10 5-10 5z M6 12v5l6 3 6-3v-5'],
+];
 
 export default function App() {
   const [token, setToken] = useState(localStorage.getItem('token') || '');
@@ -48,7 +58,6 @@ export default function App() {
   const [dashboardError, setDashboardError] = useState('');
   const dashboardRequestId = useRef(0);
   
-  const [searchQuery, setSearchQuery] = useState('');
   const [isUploading, setIsUploading] = useState(false);
   const [selectedFile, setSelectedFile] = useState(null);
   const [replaceUploadId, setReplaceUploadId] = useState('');
@@ -263,7 +272,6 @@ export default function App() {
         setSelectedFile(null);
         const updatedUploadId = String(data.upload_id);
         const isReprocessingActiveUpload = activeUploadId === updatedUploadId;
-        setSearchQuery('');
         setStudentProgress(null);
         setStudentProgressError('');
 
@@ -307,11 +315,6 @@ export default function App() {
       setErrorMessage('Network error');
     }
   };
-
-  const filteredMeritList = meritList.filter(s =>
-    s.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    s.seat_no.toLowerCase().includes(searchQuery.toLowerCase())
-  );
 
   const rankingsReady = loadedUploadId === activeUploadId && !dashboardLoading && !dashboardError;
 
@@ -451,28 +454,18 @@ export default function App() {
           </div>
         )}
 
-        <nav className="nav-menu">
-          {token && <>
-            <button className={activeTab === 'dashboard' ? 'active' : ''} onClick={() => setActiveTab('dashboard')}>
-              📊 Dashboard
+        <nav className="nav-menu" aria-label="Main navigation">
+          {navigation.filter(([id]) => token || id === 'attainment').map(([id, label, icon]) => (
+            <button key={id} className={activeTab === id ? 'active' : ''}
+              aria-current={activeTab === id ? 'page' : undefined}
+              onClick={() => { setActiveTab(id); if (id === 'history') fetchHistory(); }}>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d={icon} />
+              </svg>
+              {label}
             </button>
-            <button className={activeTab === 'upload' ? 'active' : ''} onClick={() => setActiveTab('upload')}>
-              📤 Upload Ledger
-            </button>
-            <button className={activeTab === 'merit' ? 'active' : ''} onClick={() => setActiveTab('merit')}>
-              🏆 Merit List
-            </button>
-            <button className={activeTab === 'failed' ? 'active' : ''} onClick={() => setActiveTab('failed')}>
-              ❌ Failed Students
-            </button>
-            <button className={activeTab === 'reports' ? 'active' : ''} onClick={() => setActiveTab('reports')}>Reports</button>
-            <button className={activeTab === 'history'  ? 'active' : ''} onClick={() => { setActiveTab('history'); fetchHistory(); }}>
-              📂 History Logs
-            </button>
-          </>}
-          <button className={activeTab === 'attainment' ? 'active' : ''} onClick={() => setActiveTab('attainment')}>
-            ▦ CO Attainment
-          </button>
+          ))}
         </nav>
 
         <button
@@ -485,7 +478,7 @@ export default function App() {
           }}
           className="btn-logout"
         >
-          {token ? '🚪 Sign Out' : 'Exit Demo'}
+          {token ? 'Sign Out' : 'Exit Demo'}
         </button>
       </aside>
 
@@ -569,9 +562,19 @@ export default function App() {
                   <div className="subject-chart-scroll"><div style={{ minWidth: Math.max(480, subjectAnalysis.length * 85) }}>
                   <ResponsiveContainer width="100%" height={420}>
                     <BarChart data={subjectAnalysis} margin={{ top: 20, right: 20, bottom: 8, left: 0 }}>
+                      <defs>
+                        <linearGradient id="subject-pass-fill" x2="0" y2="1">
+                          <stop stopColor="var(--success)" />
+                          <stop offset="100%" stopColor="var(--bar-pass-base)" />
+                        </linearGradient>
+                        <linearGradient id="subject-fail-fill" x2="0" y2="1">
+                          <stop stopColor="var(--error)" />
+                          <stop offset="100%" stopColor="var(--bar-fail-base)" />
+                        </linearGradient>
+                      </defs>
                       <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,.18)" />
-                      <XAxis dataKey="subject_name" angle={-42} textAnchor="end" interval={0} height={145} tick={{ fill: '#94a3b8', fontSize: 12 }} />
-                      <YAxis allowDecimals={false} tick={{ fill: '#94a3b8' }} />
+                      <XAxis dataKey="subject_name" angle={-42} textAnchor="end" interval={0} height={145} tick={{ fill: 'var(--text-muted)', fontSize: 12 }} />
+                      <YAxis allowDecimals={false} tick={{ fill: 'var(--text-muted)' }} />
                       <Tooltip content={({ active, payload }) => {
                         const subject = payload?.[0]?.payload;
                         if (!active || !subject) return null;
@@ -585,11 +588,11 @@ export default function App() {
                           </div>
                         );
                       }} />
-                      <Bar name="Passed students" dataKey="passed_students" fill="#10b981">
-                        <LabelList dataKey="passed_students" position="top" fill="#f8fafc" />
+                      <Bar name="Passed students" dataKey="passed_students" fill="url(#subject-pass-fill)" radius={[4, 4, 0, 0]}>
+                        <LabelList dataKey="passed_students" position="top" fill="var(--text-main)" />
                       </Bar>
-                      <Bar name="Failed students" dataKey="failed_students" fill="#ef4444">
-                        <LabelList dataKey="failed_students" position="top" fill="#f8fafc" />
+                      <Bar name="Failed students" dataKey="failed_students" fill="url(#subject-fail-fill)" radius={[4, 4, 0, 0]}>
+                        <LabelList dataKey="failed_students" position="top" fill="var(--text-main)" />
                       </Bar>
                     </BarChart>
                   </ResponsiveContainer>
@@ -610,11 +613,11 @@ export default function App() {
                       <ResponsiveContainer width="100%" height={300}>
                         <LineChart data={semesterProgress.semesters}>
                           <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,.18)" />
-                          <XAxis dataKey="semester" tick={{ fill: '#94a3b8' }} />
-                          <YAxis domain={[0, 100]} tick={{ fill: '#94a3b8' }} />
+                          <XAxis dataKey="semester" tick={{ fill: 'var(--text-muted)' }} />
+                          <YAxis domain={[0, 100]} tick={{ fill: 'var(--text-muted)' }} />
                           <Tooltip />
                           <Legend />
-                          <Line type="monotone" dataKey="pass_percentage" name="Pass percentage" stroke="#3b82f6" strokeWidth={3} />
+                          <Line type="monotone" dataKey="pass_percentage" name="Pass percentage" stroke="var(--primary)" strokeWidth={3} />
                         </LineChart>
                       </ResponsiveContainer>
                     </div>
@@ -623,11 +626,11 @@ export default function App() {
                       <ResponsiveContainer width="100%" height={300}>
                         <LineChart data={semesterProgress.semesters}>
                           <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,.18)" />
-                          <XAxis dataKey="semester" tick={{ fill: '#94a3b8' }} />
-                          <YAxis domain={[0, 10]} tick={{ fill: '#94a3b8' }} />
+                          <XAxis dataKey="semester" tick={{ fill: 'var(--text-muted)' }} />
+                          <YAxis domain={[0, 10]} tick={{ fill: 'var(--text-muted)' }} />
                           <Tooltip />
                           <Legend />
-                          <Line type="monotone" dataKey="average_sgpa" name="Average SGPA" stroke="#6366f1" strokeWidth={3} connectNulls />
+                          <Line type="monotone" dataKey="average_sgpa" name="Average SGPA" stroke="var(--indigo)" strokeWidth={3} connectNulls />
                         </LineChart>
                       </ResponsiveContainer>
                     </div>
@@ -638,17 +641,17 @@ export default function App() {
                       <ResponsiveContainer width="100%" height={340}>
                         <ComposedChart data={semesterComparison} margin={{ top: 20, right: 55, bottom: 10, left: 0 }}>
                           <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,.18)" />
-                          <XAxis dataKey="semester" tick={{ fill: '#94a3b8' }} />
-                          <YAxis yAxisId="count" allowDecimals={false} tick={{ fill: '#94a3b8' }} />
-                          <YAxis yAxisId="percent" orientation="right" domain={[0, 100]} tick={{ fill: '#94a3b8' }} />
-                          <YAxis yAxisId="sgpa" orientation="right" domain={[0, 10]} tick={{ fill: '#94a3b8' }} />
+                          <XAxis dataKey="semester" tick={{ fill: 'var(--text-muted)' }} />
+                          <YAxis yAxisId="count" allowDecimals={false} tick={{ fill: 'var(--text-muted)' }} />
+                          <YAxis yAxisId="percent" orientation="right" domain={[0, 100]} tick={{ fill: 'var(--text-muted)' }} />
+                          <YAxis yAxisId="sgpa" orientation="right" domain={[0, 10]} tick={{ fill: 'var(--text-muted)' }} />
                           <Tooltip />
                           <Legend />
-                          <Bar yAxisId="count" dataKey="total_students" name="Total students" fill="#64748b" />
-                          <Bar yAxisId="count" dataKey="passed_students" name="Passed" fill="#10b981" />
-                          <Bar yAxisId="count" dataKey="failed_students" name="Failed" fill="#ef4444" />
-                          <Line yAxisId="percent" type="monotone" dataKey="pass_percentage" name="Pass percentage" stroke="#3b82f6" strokeWidth={2} />
-                          <Line yAxisId="sgpa" type="monotone" dataKey="average_sgpa" name="Average SGPA" stroke="#f59e0b" strokeWidth={2} connectNulls />
+                          <Bar yAxisId="count" dataKey="total_students" name="Total students" fill="var(--primary)" />
+                          <Bar yAxisId="count" dataKey="passed_students" name="Passed" fill="var(--success)" />
+                          <Bar yAxisId="count" dataKey="failed_students" name="Failed" fill="var(--error)" />
+                          <Line yAxisId="percent" type="monotone" dataKey="pass_percentage" name="Pass percentage" stroke="var(--primary)" strokeWidth={2} />
+                          <Line yAxisId="sgpa" type="monotone" dataKey="average_sgpa" name="Average SGPA" stroke="var(--indigo)" strokeWidth={2} connectNulls />
                         </ComposedChart>
                       </ResponsiveContainer>
                       <div className="table-responsive">
@@ -718,11 +721,11 @@ export default function App() {
                         <ResponsiveContainer width="100%" height={300}>
                           <LineChart data={studentProgress.records}>
                             <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,.18)" />
-                            <XAxis dataKey="semester" tick={{ fill: '#94a3b8' }} />
-                            <YAxis domain={[0, 10]} tick={{ fill: '#94a3b8' }} />
+                            <XAxis dataKey="semester" tick={{ fill: 'var(--text-muted)' }} />
+                            <YAxis domain={[0, 10]} tick={{ fill: 'var(--text-muted)' }} />
                             <Tooltip />
                             <Legend />
-                            <Line type="monotone" dataKey="sgpa" name="Student SGPA" stroke="#10b981" strokeWidth={3} connectNulls />
+                            <Line type="monotone" dataKey="sgpa" name="Student SGPA" stroke="var(--success)" strokeWidth={3} connectNulls />
                           </LineChart>
                         </ResponsiveContainer>
                       ) : (
@@ -795,18 +798,18 @@ export default function App() {
                     onChange={(e) => setSelectedFile(e.target.files[0])}
                   />
                   <label htmlFor="ledger-file">
+                    <span className="upload-symbol" aria-hidden="true">
+                      <svg width="38" height="38" viewBox="0 0 32 32" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M9 24H7a5 5 0 0 1-.7-9.95A9 9 0 0 1 23.8 12a6.1 6.1 0 0 1 1.1 12H23" />
+                        <path d={selectedFile ? 'm11 21 3.4 3.4L21 17' : 'M16 27V15m-5 5 5-5 5 5'} />
+                      </svg>
+                    </span>
                     {selectedFile ? (
                       <div className="file-info">
-                        <span>📄</span>
                         <p>{selectedFile.name}</p>
                         <p className="file-size">{(selectedFile.size / (1024 * 1024)).toFixed(2)} MB</p>
                       </div>
-                    ) : (
-                      <div className="drop-prompt">
-                        <span>📥</span>
-                        <p>Drag and drop your SPPU Ledger PDF file here, or click to browse</p>
-                      </div>
-                    )}
+                    ) : <p>Drop your ledger PDF here or click to browse</p>}
                   </label>
                 </div>
 
@@ -869,55 +872,7 @@ export default function App() {
         {activeTab === 'merit' && rankingsReady && (
           <div className="tab-pane">
             <SubjectRankings key={activeUploadId} subjects={subjectRankings} />
-            <div className="panel">
-              <div className="panel-header">
-                <h2>Merit List (Academic Rankings)</h2>
-                <input
-                  type="text"
-                  placeholder="Search student by Name or Seat No..."
-                  className="search-input"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                />
-              </div>
-
-              <div className="table-responsive">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Rank</th>
-                      <th>Seat No</th>
-                      <th>Student Name</th>
-                      <th>Department</th>
-                      <th>SGPA</th>
-                      <th>Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredMeritList.length > 0 ? (
-                      filteredMeritList.map((s, idx) => (
-                        <tr key={idx}>
-                          <td><strong>#{idx + 1}</strong></td>
-                          <td>{s.seat_no}</td>
-                          <td><strong>{s.name}</strong></td>
-                          <td>{s.branch}</td>
-                          <td><span className="badge-sgpa">{s.sgpa}</span></td>
-                          <td>
-                            <span className={`badge-status ${s.status.toLowerCase() === 'pass' ? 'badge-pass' : 'badge-fail'}`}>
-                              {s.status}
-                            </span>
-                          </td>
-                        </tr>
-                      ))
-                    ) : (
-                      <tr>
-                        <td colSpan="6" className="text-center">No student merit records matches.</td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </div>
+            <MeritRanking key={activeUploadId + "-merit"} students={meritList} />
           </div>
         )}
 
