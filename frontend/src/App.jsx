@@ -745,7 +745,11 @@ export default function App() {
         )}
 
         {activeTab === 'attainment' && (
-          <COAttainment isDemo={!token} />
+          <COAttainment
+            isDemo={!token}
+            institutionName={user?.institute || ''}
+            departmentName={user?.branch || ''}
+          />
         )}
       </main>
     </div>
