@@ -1,8 +1,14 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 import os
-import sys
-from ledger_parser import parse_sppu_ledger, generate_excel_from_data
+import re
+import tempfile
+from ledger_parser import (
+    extract_text_horizontal,
+    detect_ledger_metadata,
+    parse_sppu_ledger,
+    generate_excel_from_data,
+)
 
 app = Flask(__name__)
 CORS(app)
@@ -29,32 +35,37 @@ def parse_ledger():
         return jsonify({"error": "No selected file"}), 400
     
     upload_id = request.form.get('upload_id')
-    if not upload_id:
+    if not re.fullmatch(r'[0-9a-f-]{1,64}', upload_id or ''):
         return jsonify({"error": "Missing upload_id"}), 400
 
+    with tempfile.NamedTemporaryFile(dir=UPLOADS_DIR, suffix=".pdf", delete=False) as tmp:
+        temp_pdf_path = tmp.name
     try:
-        temp_pdf_path = os.path.join(UPLOADS_DIR, file.filename)
         file.save(temp_pdf_path)
         
+        full_text = extract_text_horizontal(temp_pdf_path)
+        metadata = detect_ledger_metadata(full_text)
         students = parse_sppu_ledger(temp_pdf_path)
         
         excel_filename = f"report_{upload_id}.xlsx"
         excel_path = os.path.join(GENERATED_DIR, excel_filename)
         generate_excel_from_data(students, excel_path)
         
-        if os.path.exists(temp_pdf_path):
-            os.remove(temp_pdf_path)
 
         return jsonify({
             "success": True,
             "upload_id": upload_id,
-            "students": students
+            "students": students,
+            "metadata": metadata
         })
         
     except Exception as e:
         import traceback
         traceback.print_exc()
         return jsonify({"error": str(e)}), 500
+
+    finally:
+        os.remove(temp_pdf_path)
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5002))

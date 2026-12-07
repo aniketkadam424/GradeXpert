@@ -22,28 +22,35 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS ledger_uploads (
   id INT AUTO_INCREMENT PRIMARY KEY,
   filename VARCHAR(255) NOT NULL,
+  file_hash CHAR(64) NULL,
   upload_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   uploaded_by INT NOT NULL,
   academic_year VARCHAR(20),
   semester VARCHAR(10),
+  examination_session VARCHAR(100) NULL,
+  semester_confidence VARCHAR(20) DEFAULT 'missing',
   total_students INT DEFAULT 0,
   pass_count INT DEFAULT 0,
   fail_count INT DEFAULT 0,
+  unknown_count INT DEFAULT 0,
   FOREIGN KEY (uploaded_by) REFERENCES users(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS subjects (
   id INT AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(100) NOT NULL,
+  code VARCHAR(50) NULL,
   branch_id INT NOT NULL,
   semester INT NOT NULL,
   FOREIGN KEY (branch_id) REFERENCES branches(id) ON DELETE CASCADE,
-  UNIQUE KEY unique_subject (name, branch_id, semester)
+  UNIQUE KEY unique_subject_code (name, code, branch_id, semester),
+  INDEX idx_subject_code (code)
 );
 
 CREATE TABLE IF NOT EXISTS students (
   id INT AUTO_INCREMENT PRIMARY KEY,
-  seat_no VARCHAR(20) UNIQUE NOT NULL,
+  seat_no VARCHAR(20) NOT NULL,
+  prn VARCHAR(50) NULL,
   name VARCHAR(150) NOT NULL,
   branch_id INT NULL,
   academic_year VARCHAR(20),
@@ -51,19 +58,26 @@ CREATE TABLE IF NOT EXISTS students (
   sgpa FLOAT NULL,
   status VARCHAR(20) NULL,
   FOREIGN KEY (branch_id) REFERENCES branches(id) ON DELETE SET NULL,
-  FOREIGN KEY (upload_id) REFERENCES ledger_uploads(id) ON DELETE SET NULL
+  FOREIGN KEY (upload_id) REFERENCES ledger_uploads(id) ON DELETE CASCADE,
+  UNIQUE KEY unique_student_ledger (upload_id, seat_no),
+  INDEX idx_student_prn (prn),
+  INDEX idx_student_upload_status (upload_id, status)
 );
 
 CREATE TABLE IF NOT EXISTS marks (
   id INT AUTO_INCREMENT PRIMARY KEY,
   student_id INT NOT NULL,
   subject_id INT NOT NULL,
-  marks_obtained FLOAT NOT NULL,
+  marks_obtained FLOAT NULL,
   max_marks FLOAT DEFAULT 100.0,
   grade VARCHAR(5),
+  status VARCHAR(20) DEFAULT 'Unknown',
+  ledger_id INT NULL,
   FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE,
   FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE,
-  UNIQUE KEY unique_marks (student_id, subject_id)
+  FOREIGN KEY (ledger_id) REFERENCES ledger_uploads(id) ON DELETE CASCADE,
+  UNIQUE KEY unique_marks (student_id, subject_id),
+  INDEX idx_marks_subject_status (subject_id, status)
 );
 
 -- Seed default branches

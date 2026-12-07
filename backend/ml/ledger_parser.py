@@ -5,6 +5,62 @@ import logging
 
 logging.basicConfig(filename='ledger_debug.log', level=logging.INFO, format='%(asctime)s - %(message)s')
 
+SEMESTER_PATTERNS = [
+    r"\bsemester\s*(?:[-:]?\s*)?(one|two|three|four|five|six|seven|eight|[ivx]{1,6}|[1-8])\b",
+    r"\bsem(?:ester)?\s*(?:[-:]?\s*)?(one|two|three|four|five|six|seven|eight|[ivx]{1,6}|[1-8])\b",
+]
+
+WORD_TO_SEMESTER = {
+    "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8",
+    "i": "1", "ii": "2", "iii": "3", "iv": "4",
+    "v": "5", "vi": "6", "vii": "7", "viii": "8",
+}
+
+def detect_ledger_metadata(full_text):
+    normalized = re.sub(r"\s+", " ", full_text)
+    semester = None
+    for line in full_text.splitlines():
+        candidate = line.strip()
+        if not candidate or re.match(r"^[*]?\s*\d{3,}", candidate) or "*" in candidate:
+            continue
+        for pattern in SEMESTER_PATTERNS:
+            match = re.search(pattern, candidate, re.IGNORECASE)
+            if match:
+                raw = match.group(1).lower()
+                semester = WORD_TO_SEMESTER.get(
+                    raw,
+                    raw if raw.isdigit() and 1 <= int(raw) <= 8 else None
+                )
+                if semester:
+                    break
+        if semester:
+            break
+
+    academic_year = None
+    year_match = re.search(
+        r"\b(20\d{2}\s*[-/]\s*20\d{2}|20\d{2}\s*[-/]\s*\d{2})\b",
+        normalized
+    )
+    if year_match:
+        academic_year = re.sub(r"\s+", "", year_match.group(1).replace("/", "-"))
+
+    examination_session = None
+    session_match = re.search(
+        r"(?:examination|exam(?:ination)? session)\s*[:\-]?\s*([A-Za-z]+\s*20\d{2}|20\d{2})(?!\s*[-/]\s*\d)",
+        normalized,
+        re.IGNORECASE
+    )
+    if session_match:
+        examination_session = session_match.group(1).strip()
+
+    return {
+        "semester": semester,
+        "semester_confidence": "detected" if semester else "missing",
+        "academic_year": academic_year,
+        "examination_session": examination_session,
+    }
+
 def extract_text_horizontal(pdf_path):
     
     full_text = ""
@@ -25,6 +81,47 @@ def extract_text_horizontal(pdf_path):
                 line_text = " ".join([word[1] for word in line_words])
                 full_text += line_text + "\n"
     return full_text
+
+def consolidate_subject_records(subjects):
+    consolidated = {}
+    for subject in subjects:
+        key = subject.get("subject_code") or subject.get("subject_name")
+        if not key:
+            continue
+
+        existing = consolidated.get(key)
+        if not existing:
+            consolidated[key] = subject.copy()
+            continue
+
+        existing_status = existing.get("status", "Unknown")
+        next_status = subject.get("status", "Unknown")
+        if "Fail" in (existing_status, next_status):
+            existing["status"] = "Fail"
+            if next_status == "Fail" and existing.get("grade") != "F":
+                existing["grade"] = subject.get("grade")
+        elif "Unknown" in (existing_status, next_status):
+            existing["status"] = "Unknown"
+            if next_status == "Unknown":
+                existing["grade"] = subject.get("grade")
+        else:
+            existing["status"] = "Pass"
+
+        first_marks = re.fullmatch(r"(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)", str(existing.get("marks", "")))
+        next_marks = re.fullmatch(r"(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)", str(subject.get("marks", "")))
+        if first_marks and next_marks:
+            marks = float(first_marks.group(1)) + float(next_marks.group(1))
+            maximum = float(first_marks.group(2)) + float(next_marks.group(2))
+            existing["marks"] = f"{marks:g}/{maximum:g}"
+        elif next_marks:
+            existing["marks"] = subject.get("marks")
+
+        details = []
+        for value in (existing.get("tw_pr", ""), subject.get("tw_pr", "")):
+            details.extend(part for part in str(value).split(" | ") if part and part not in details)
+        existing["tw_pr"] = " | ".join(details)
+
+    return list(consolidated.values())
 
 def parse_sppu_ledger(pdf_path):
     
@@ -67,8 +164,8 @@ def parse_sppu_ledger(pdf_path):
                 "prn": "",
                 "subjects": {},
                 "subjects_list": [],
-                "sgpa": 0.0,
-                "status": "Fail" 
+                "sgpa": None,
+                "status": "Unknown"
             }
             
             name_match = re.search(r"Name\s*:\s*(.+?)(?=\s+Mother\s*:|\s+PRN\s*:|$)", line, re.IGNORECASE)
@@ -101,10 +198,12 @@ def parse_sppu_ledger(pdf_path):
                 if prn_match and not current_student["prn"]:
                     current_student["prn"] = prn_match.group(1)
                 
-            sgpa_match = re.search(r"SGPA\s*:\s*([\d\.]+)", line, re.IGNORECASE)
+            sgpa_match = re.search(r"SGPA\s*:\s*(\d+(?:\.\d+)?)", line, re.IGNORECASE)
             if sgpa_match:
-                current_student["sgpa"] = float(sgpa_match.group(1))
-                current_student["status"] = "Pass" 
+                parsed_sgpa = float(sgpa_match.group(1))
+                if 0 <= parsed_sgpa <= 10:
+                    current_student["sgpa"] = parsed_sgpa
+                    current_student["status"] = "Pass"
                 
             if "FAIL" in line.upper() or "FAILS" in line.upper():
                 current_student["status"] = "Fail"
@@ -156,10 +255,14 @@ def parse_sppu_ledger(pdf_path):
                     name_prefix = ""
                     name_suffix = ""
                     
-                    if i > 0:
+                    if i > 0 and not name_core.lstrip().startswith('*'):
                         prev_line = lines[i-1].strip()
                         if prev_line and not re.match(r'^(?:SEAT|Name|PROGRAM|PRN|SUB|[0-9]{3,})', prev_line, re.IGNORECASE):
-                            if prev_line.startswith('*') or not any(char.isdigit() for char in prev_line):
+                            is_semester_header = any(
+                                re.search(pattern, prev_line, re.IGNORECASE)
+                                for pattern in SEMESTER_PATTERNS
+                            )
+                            if not is_semester_header and (prev_line.startswith('*') or not any(char.isdigit() for char in prev_line)):
                                 name_prefix = prev_line
 
                     if i + 1 < len(lines):
@@ -274,6 +377,14 @@ def parse_sppu_ledger(pdf_path):
                                 comp_strings.append(f"{clean_cname}: {p}")
                         tw_pr_str = " | ".join(comp_strings) if comp_strings else tw_pr_str
 
+                        grade_upper = str(found_grade).upper()
+                        if grade_upper in {'AB', 'ABSENT', 'XX', 'WH'}:
+                            subject_status = "Unknown"
+                        elif grade_upper in {'F', 'FF', 'NP'}:
+                            subject_status = "Fail"
+                        else:
+                            subject_status = "Pass"
+
                         current_student["subjects_list"].append({
                             "seat_no": current_student["seat_no"],
                             "subject_code": code,
@@ -281,11 +392,16 @@ def parse_sppu_ledger(pdf_path):
                             "grade": found_grade,
                             "marks": total_marks,
                             "tw_pr": tw_pr_str,
-                            "status": "Fail" if found_grade in ['F', 'FF'] else "Pass"
+                            "status": subject_status
                         })
 
     if current_student:
         students.append(current_student)
+
+    for student in students:
+        student["subjects_list"] = consolidate_subject_records(student["subjects_list"])
+        if any(subject["status"] == "Fail" for subject in student["subjects_list"]):
+            student["status"] = "Fail"
         
     return students
 

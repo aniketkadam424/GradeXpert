@@ -4,6 +4,7 @@ import multer from 'multer';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import mysql from 'mysql2/promise';
 import bcrypt from 'bcrypt';
@@ -35,6 +36,114 @@ const pool = mysql.createPool({
   connectionLimit: 10,
   queueLimit: 0
 });
+
+async function ensureColumn(table, column, definition) {
+  const [rows] = await pool.query(
+    `SELECT 1 FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+    [table, column]
+  );
+  if (rows.length === 0) {
+    await pool.query(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+async function ensureIndex(table, indexName, definition) {
+  const [rows] = await pool.query(
+    `SELECT 1 FROM information_schema.STATISTICS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?`,
+    [table, indexName]
+  );
+  if (rows.length === 0) {
+    await pool.query(`ALTER TABLE ${table} ADD ${definition}`);
+  }
+}
+
+async function ensureForeignKey(table, constraintName, definition) {
+  const [rows] = await pool.query(
+    `SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS
+     WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = ? AND CONSTRAINT_NAME = ?`,
+    [table, constraintName]
+  );
+  if (rows.length === 0) {
+    await pool.query(`ALTER TABLE ${table} ADD CONSTRAINT ${constraintName} ${definition}`);
+  }
+}
+
+async function ensureStudentLedgerUniqueness() {
+  const [seatIndexes] = await pool.query(
+    `SELECT INDEX_NAME, NON_UNIQUE, COUNT(*) AS column_count
+     FROM information_schema.STATISTICS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'students'
+       AND INDEX_NAME IN (
+         SELECT INDEX_NAME FROM information_schema.STATISTICS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'students' AND COLUMN_NAME = 'seat_no'
+       )
+     GROUP BY INDEX_NAME, NON_UNIQUE`,
+  );
+  for (const index of seatIndexes) {
+    if (index.NON_UNIQUE === 0 && index.INDEX_NAME !== 'PRIMARY' && Number(index.column_count) === 1) {
+      await pool.query(`ALTER TABLE students DROP INDEX ${index.INDEX_NAME}`);
+    }
+  }
+  await ensureIndex('students', 'unique_student_ledger', 'UNIQUE INDEX unique_student_ledger (upload_id, seat_no)');
+}
+
+async function ensureSubjectCodeUniqueness() {
+  const [legacyIndexes] = await pool.query(
+    `SELECT INDEX_NAME FROM information_schema.STATISTICS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'subjects'
+       AND INDEX_NAME = 'unique_subject' AND NON_UNIQUE = 0
+     GROUP BY INDEX_NAME`
+  );
+  if (legacyIndexes.length > 0) {
+    await pool.query('ALTER TABLE subjects DROP INDEX unique_subject');
+  }
+  await ensureIndex(
+    'subjects',
+    'unique_subject_code',
+    'UNIQUE INDEX unique_subject_code (name, code, branch_id, semester)'
+  );
+}
+
+async function ensureAnalyticsSchema() {
+  await ensureColumn('ledger_uploads', 'file_hash', 'CHAR(64) NULL');
+  await ensureColumn('ledger_uploads', 'examination_session', 'VARCHAR(100) NULL');
+  await ensureColumn('ledger_uploads', 'semester_confidence', "VARCHAR(20) DEFAULT 'missing'");
+  await ensureColumn('ledger_uploads', 'unknown_count', 'INT DEFAULT 0');
+  await ensureColumn('subjects', 'code', 'VARCHAR(50) NULL');
+  await ensureColumn('students', 'prn', 'VARCHAR(50) NULL');
+  await ensureColumn('marks', 'status', "VARCHAR(20) DEFAULT 'Unknown'");
+  await ensureColumn('marks', 'ledger_id', 'INT NULL');
+  const [marksColumns] = await pool.query(
+    `SELECT IS_NULLABLE FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'marks' AND COLUMN_NAME = 'marks_obtained'`
+  );
+  if (marksColumns.length > 0 && marksColumns[0].IS_NULLABLE === 'NO') {
+    await pool.query('ALTER TABLE marks MODIFY COLUMN marks_obtained FLOAT NULL');
+  }
+
+  await ensureIndex('ledger_uploads', 'idx_ledger_semester', 'INDEX idx_ledger_semester (semester)');
+  await ensureIndex('ledger_uploads', 'idx_ledger_academic_year', 'INDEX idx_ledger_academic_year (academic_year)');
+  const [legacyHashIndex] = await pool.query(
+    `SELECT 1 FROM information_schema.STATISTICS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ledger_uploads'
+       AND INDEX_NAME = 'unique_ledger_hash' LIMIT 1`
+  );
+  if (legacyHashIndex.length) {
+    await pool.query('ALTER TABLE ledger_uploads DROP INDEX unique_ledger_hash');
+  }
+  await ensureIndex('subjects', 'idx_subject_code', 'INDEX idx_subject_code (code)');
+  await ensureSubjectCodeUniqueness();
+  await ensureIndex('students', 'idx_student_prn', 'INDEX idx_student_prn (prn)');
+  await ensureIndex('students', 'idx_student_upload_status', 'INDEX idx_student_upload_status (upload_id, status)');
+  await ensureIndex('marks', 'idx_marks_subject_status', 'INDEX idx_marks_subject_status (subject_id, status)');
+  await ensureForeignKey('marks', 'fk_marks_ledger', 'FOREIGN KEY (ledger_id) REFERENCES ledger_uploads(id) ON DELETE CASCADE');
+  await ensureStudentLedgerUniqueness();
+}
+
+const analyticsSchemaReady = ensureAnalyticsSchema();
+analyticsSchemaReady.catch(error => console.error('Analytics schema migration failed:', error));
 
 async function seedAdmin() {
   try {
@@ -162,21 +271,66 @@ app.get('/api/auth/me', authenticateToken, async (req, res) => {
 app.post('/api/upload', authenticateToken, upload.single('ledger'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
 
-  const connection = await pool.getConnection();
+  let connection;
+  const reportKey = crypto.randomUUID();
+  const stagedReport = path.join(generatedDir, `report_${reportKey}.xlsx`);
   try {
+    connection = await pool.getConnection();
+    await analyticsSchemaReady;
     await connection.beginTransaction();
 
-    const [uploadInsert] = await connection.query(
-      'INSERT INTO ledger_uploads (filename, uploaded_by, academic_year, semester) VALUES (?, ?, ?, ?)',
-      [req.file.originalname, req.user.id, '2023-2024', '2']
-    );
-    const uploadId = uploadInsert.insertId;
+    const fileBuffer = fs.readFileSync(req.file.path);
+    const fileHash = crypto.createHash('sha256').update(fileBuffer).digest('hex');
+    const replaceUploadId = String(req.body.replace_upload_id || '').trim();
+    if (replaceUploadId && !/^[1-9]\d*$/.test(replaceUploadId)) {
+      await connection.rollback();
+      fs.unlinkSync(req.file.path);
+      return res.status(400).json({ error: 'Select a valid existing ledger to replace.' });
+    }
 
-    const pythonUrl = process.env.PYTHON_SERVICE_URL || 'http://localhost:5002';
+    if (replaceUploadId) {
+      const uploadQuery = req.user.role === 'admin'
+        ? 'SELECT id FROM ledger_uploads WHERE id = ? FOR UPDATE'
+        : 'SELECT id FROM ledger_uploads WHERE id = ? AND uploaded_by = ? FOR UPDATE';
+      const uploadParams = req.user.role === 'admin'
+        ? [replaceUploadId]
+        : [replaceUploadId, req.user.id];
+      const [existingUploads] = await connection.query(uploadQuery, uploadParams);
+      if (existingUploads.length === 0) {
+        await connection.rollback();
+        fs.unlinkSync(req.file.path);
+        return res.status(404).json({ error: 'The selected ledger was not found.' });
+      }
+    }
+
+    const manualSemester = req.body.semester?.trim();
+    const manualAcademicYear = req.body.academic_year?.trim();
+    const manualSession = req.body.examination_session?.trim();
+    if (manualSemester && !/^[1-8]$/.test(manualSemester)) {
+      await connection.rollback();
+      fs.unlinkSync(req.file.path);
+      return res.status(400).json({ error: 'Semester must be between 1 and 8.' });
+    }
+
+    let uploadId;
+    if (replaceUploadId) {
+      uploadId = Number(replaceUploadId);
+    } else {
+      const [uploadInsert] = await connection.query(
+        `INSERT INTO ledger_uploads
+         (filename, file_hash, uploaded_by, academic_year, semester, examination_session, semester_confidence)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [req.file.originalname, fileHash, req.user.id, manualAcademicYear || null,
+         manualSemester || null, manualSession || null, manualSemester ? 'manual' : 'missing']
+      );
+      uploadId = uploadInsert.insertId;
+    }
+
+    const pythonUrl = process.env.PYTHON_SERVICE_URL || 'http://127.0.0.1:5002';
     const formData = new FormData();
-    const blob = new Blob([fs.readFileSync(req.file.path)], { type: req.file.mimetype });
+    const blob = new Blob([fileBuffer], { type: req.file.mimetype });
     formData.append('ledger', blob, req.file.originalname);
-    formData.append('upload_id', uploadId.toString());
+    formData.append('upload_id', reportKey);
 
     const pyResponse = await fetch(`${pythonUrl}/parse`, {
       method: 'POST',
@@ -190,152 +344,181 @@ app.post('/api/upload', authenticateToken, upload.single('ledger'), async (req, 
 
     const pyData = await pyResponse.json();
     const studentsList = pyData.students || [];
+    const detected = pyData.metadata || {};
+    const semester = manualSemester || detected.semester || null;
+    const academicYear = manualAcademicYear || detected.academic_year || null;
+    const examinationSession = manualSession || detected.examination_session || null;
+    const semesterConfidence = manualSemester ? 'manual' : (detected.semester_confidence || 'missing');
+
+    await connection.query(
+      `UPDATE ledger_uploads
+       SET filename = ?, file_hash = ?, semester = ?, academic_year = ?, examination_session = ?, semester_confidence = ?
+       WHERE id = ?`,
+      [req.file.originalname, fileHash, semester, academicYear, examinationSession, semesterConfidence, uploadId]
+    );
+
+    if (!studentsList.length) {
+      await connection.rollback();
+      return res.status(422).json({ error: 'No student results were found in this ledger.' });
+    }
+
+    if (replaceUploadId) {
+      await connection.query(
+        `DELETE marks FROM marks
+         INNER JOIN students ON students.id = marks.student_id
+         WHERE students.upload_id = ?`,
+        [uploadId]
+      );
+      await connection.query('DELETE FROM students WHERE upload_id = ?', [uploadId]);
+    }
 
     let passCount = 0;
     let failCount = 0;
-
+    let unknownCount = 0;
+    let processedCount = 0;
     const branchCache = {};
     const subjectCache = {};
 
     for (const studentData of studentsList) {
       const branchName = studentData.branch || 'Unknown';
-      let branchId = null;
-
-      if (branchCache[branchName]) {
-        branchId = branchCache[branchName];
-      } else {
+      let branchId = branchCache[branchName];
+      if (!branchId) {
         const [branches] = await connection.query('SELECT id FROM branches WHERE name = ?', [branchName]);
-        if (branches.length > 0) {
-          branchId = branches[0].id;
-        } else {
-          const [insBranch] = await connection.query('INSERT INTO branches (name) VALUES (?)', [branchName]);
-          branchId = insBranch.insertId;
+        if (branches.length > 0) branchId = branches[0].id;
+        else {
+          const [insertBranch] = await connection.query('INSERT INTO branches (name) VALUES (?)', [branchName]);
+          branchId = insertBranch.insertId;
         }
         branchCache[branchName] = branchId;
       }
 
-      const seatNo = studentData.seat_no;
-      const studentName = studentData.name || '';
-      const sgpa = studentData.sgpa || 0.0;
-      const status = studentData.status || 'Fail';
-
-      if (status === 'Pass') passCount++;
-      else failCount++;
+      const seatNo = (studentData.seat_no || '').trim();
+      if (!seatNo) continue;
+      const studentName = studentData.name || 'Unknown';
+      const prn = (studentData.prn || '').trim() || null;
+      const sgpa = studentData.sgpa != null && Number.isFinite(Number(studentData.sgpa)) &&
+        Number(studentData.sgpa) >= 0 && Number(studentData.sgpa) <= 10
+        ? Number(studentData.sgpa)
+        : null;
+      const studentStatus = String(studentData.status || '').toLowerCase();
+      const status = studentStatus === 'pass' ? 'Pass' : studentStatus === 'fail' ? 'Fail' : 'Unknown';
 
       const [studentResult] = await connection.query(
-        `INSERT INTO students (seat_no, name, branch_id, academic_year, upload_id, sgpa, status) 
-         VALUES (?, ?, ?, ?, ?, ?, ?) 
-         ON DUPLICATE KEY UPDATE 
-           name = VALUES(name), 
-           branch_id = VALUES(branch_id), 
-           academic_year = VALUES(academic_year), 
-           upload_id = VALUES(upload_id),
-           sgpa = VALUES(sgpa),
-           status = VALUES(status)`,
-        [seatNo, studentName, branchId, '2023-2024', uploadId, sgpa, status]
+        `INSERT INTO students
+         (seat_no, prn, name, branch_id, academic_year, upload_id, sgpa, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           prn = VALUES(prn), name = VALUES(name), branch_id = VALUES(branch_id),
+           academic_year = VALUES(academic_year), sgpa = VALUES(sgpa), status = VALUES(status)`,
+        [seatNo, prn, studentName, branchId, academicYear, uploadId, sgpa, status]
       );
 
-      let studentId = null;
-      if (studentResult.insertId) {
-        studentId = studentResult.insertId;
-      } else {
-        const [studentRows] = await connection.query('SELECT id FROM students WHERE seat_no = ?', [seatNo]);
-        studentId = studentRows[0].id;
+      let studentId = studentResult.insertId;
+      if (!studentId) {
+        const [studentRows] = await connection.query(
+          'SELECT id FROM students WHERE upload_id = ? AND seat_no = ?',
+          [uploadId, seatNo]
+        );
+        studentId = studentRows[0]?.id;
       }
+      if (!studentId) continue;
+      processedCount++;
+      if (status === 'Pass') passCount++;
+      else if (status === 'Fail') failCount++;
+      else unknownCount++;
 
-      const subjectsList = studentData.subjects_list || [];
-      for (const sub of subjectsList) {
-        const subCode = sub.subject_code;
-        const subName = sub.subject_name;
-        const subGrade = sub.grade || '';
-        const marksStr = sub.marks ? sub.marks.toString() : '';
+      for (const sub of studentData.subjects_list || []) {
+        const subCode = sub.subject_code ? String(sub.subject_code).trim() : null;
+        const subName = sub.subject_name ? String(sub.subject_name).trim() : (subCode ? `Subject ${subCode}` : null);
+        if (!subName) continue;
 
-        const subjectKey = `${subName}_${branchId}_2`;
-        let subjectId = null;
-
-        if (subjectCache[subjectKey]) {
-          subjectId = subjectCache[subjectKey];
-        } else {
-          const [subjRows] = await connection.query(
-            'SELECT id FROM subjects WHERE name = ? AND branch_id = ? AND semester = ?',
-            [subName, branchId, 2]
+        const subjectKey = `${subName}_${subCode || ''}_${branchId}_${semester}`;
+        let subjectId = subjectCache[subjectKey];
+        if (!subjectId) {
+          const [subjectRows] = await connection.query(
+            'SELECT id FROM subjects WHERE name = ? AND code <=> ? AND branch_id = ? AND semester = ?',
+            [subName, subCode, branchId, Number(semester)]
           );
-          if (subjRows.length > 0) {
-            subjectId = subjRows[0].id;
+          if (subjectRows.length > 0) {
+            subjectId = subjectRows[0].id;
+            await connection.query('UPDATE subjects SET code = COALESCE(code, ?) WHERE id = ?', [subCode, subjectId]);
           } else {
-            const [insSubj] = await connection.query(
-              'INSERT INTO subjects (name, branch_id, semester) VALUES (?, ?, ?)',
-              [subName, branchId, 2]
+            const [insertSubject] = await connection.query(
+              'INSERT INTO subjects (name, code, branch_id, semester) VALUES (?, ?, ?, ?)',
+              [subName, subCode, branchId, Number(semester)]
             );
-            subjectId = insSubj.insertId;
+            subjectId = insertSubject.insertId;
           }
           subjectCache[subjectKey] = subjectId;
         }
 
-        let marksObtained = 0.0;
-        let maxMarks = 100.0;
-        let finalGrade = subGrade;
-
-        if (marksStr) {
-          const match = marksStr.match(/(\d+)\s*\/\s*(\d+)/);
-          if (match) {
-            marksObtained = parseFloat(match[1]);
-            maxMarks = parseFloat(match[2]);
-          } else if (/^\d+$/.test(marksStr)) {
-            marksObtained = parseFloat(marksStr);
-          } else {
-            finalGrade = 'F';
-          }
+        let marksObtained = null;
+        let maxMarks = 100;
+        const marksStr = sub.marks ? String(sub.marks) : '';
+        const fraction = marksStr.match(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/);
+        if (fraction) {
+          marksObtained = Number(fraction[1]);
+          maxMarks = Number(fraction[2]);
+        } else if (/^\d+(?:\.\d+)?$/.test(marksStr)) {
+          marksObtained = Number(marksStr);
         }
 
-        if (!finalGrade || ['AB', 'ABSENT', 'FF', 'F'].includes(finalGrade.toUpperCase())) {
-          finalGrade = 'F';
-        }
+        const grade = sub.grade ? String(sub.grade).toUpperCase() : '';
+        let resultStatus = sub.status || 'Unknown';
+        if (!['Pass', 'Fail', 'Unknown'].includes(resultStatus)) resultStatus = 'Unknown';
 
         await connection.query(
-          `INSERT INTO marks (student_id, subject_id, marks_obtained, max_marks, grade) 
-           VALUES (?, ?, ?, ?, ?) 
-           ON DUPLICATE KEY UPDATE 
-             marks_obtained = VALUES(marks_obtained), 
-             max_marks = VALUES(max_marks), 
-             grade = VALUES(grade)`,
-          [studentId, subjectId, marksObtained, maxMarks, finalGrade]
+          `INSERT INTO marks
+           (student_id, subject_id, marks_obtained, max_marks, grade, status, ledger_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE
+             marks_obtained = VALUES(marks_obtained), max_marks = VALUES(max_marks),
+             grade = VALUES(grade), status = VALUES(status), ledger_id = VALUES(ledger_id)`,
+          [studentId, subjectId, marksObtained, maxMarks, grade || null, resultStatus, uploadId]
         );
       }
     }
 
     await connection.query(
-      'UPDATE ledger_uploads SET total_students = ?, pass_count = ?, fail_count = ? WHERE id = ?',
-      [studentsList.length, passCount, failCount, uploadId]
+      'UPDATE ledger_uploads SET total_students = ?, pass_count = ?, fail_count = ?, unknown_count = ? WHERE id = ?',
+      [processedCount, passCount, failCount, unknownCount, uploadId]
     );
 
     await connection.commit();
-
-    if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+    fs.renameSync(stagedReport, path.join(generatedDir, `report_${uploadId}.xlsx`));
 
     res.json({
-      message: 'File processing completed successfully!',
+      message: replaceUploadId
+        ? 'Existing ledger reprocessed successfully.'
+        : 'File processing completed successfully!',
       upload_id: uploadId,
-      students_processed: studentsList.length
+      reprocessed: Boolean(replaceUploadId),
+      students_processed: processedCount,
+      unknown_count: unknownCount,
+      detected_semester: semester,
+      academic_year: academicYear,
+      examination_session: examinationSession,
+      semester_confidence: semesterConfidence
     });
-
   } catch (error) {
-    await connection.rollback();
-    if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+    await connection?.rollback();
     console.error('Upload processing error:', error);
     res.status(500).json({ error: error.message });
   } finally {
-    connection.release();
+    connection?.release();
+    fs.rmSync(req.file.path, { force: true });
+    fs.rmSync(stagedReport, { force: true });
   }
 });
 
 app.get('/api/history', authenticateToken, async (req, res) => {
   try {
-    let query = 'SELECT * FROM ledger_uploads ORDER BY upload_date DESC';
+    await analyticsSchemaReady;
+    let query = 'SELECT * FROM ledger_uploads ORDER BY upload_date DESC, id DESC';
     let params = [];
 
     if (req.user.role !== 'admin') {
-      query = 'SELECT * FROM ledger_uploads WHERE uploaded_by = ? ORDER BY upload_date DESC';
+      query = 'SELECT * FROM ledger_uploads WHERE uploaded_by = ? ORDER BY upload_date DESC, id DESC';
       params = [req.user.id];
     }
 
@@ -352,7 +535,12 @@ app.get('/api/history', authenticateToken, async (req, res) => {
         total_students: u.total_students,
         pass_percentage: passPerc,
         pass_count: u.pass_count,
-        fail_count: u.fail_count
+        fail_count: u.fail_count,
+        unknown_count: u.unknown_count || 0,
+        semester: ['detected', 'manual'].includes(u.semester_confidence) ? u.semester : null,
+        academic_year: ['detected', 'manual'].includes(u.semester_confidence) ? u.academic_year : null,
+        examination_session: ['detected', 'manual'].includes(u.semester_confidence) ? u.examination_session : null,
+        semester_confidence: u.semester_confidence
       };
     });
 
@@ -380,28 +568,45 @@ app.delete('/api/history/:id', authenticateToken, async (req, res) => {
   }
 });
 
-async function getActiveUploadId(userId, requestedUploadId) {
+async function getActiveUploadId(user, requestedUploadId) {
   if (requestedUploadId && requestedUploadId !== 'undefined' && requestedUploadId !== 'null') {
-    return requestedUploadId;
+    const query = user.role === 'admin'
+      ? 'SELECT id FROM ledger_uploads WHERE id = ?'
+      : 'SELECT id FROM ledger_uploads WHERE id = ? AND uploaded_by = ?';
+    const params = user.role === 'admin' ? [requestedUploadId] : [requestedUploadId, user.id];
+    const [rows] = await pool.query(
+      query,
+      params
+    );
+    return rows.length > 0 ? rows[0].id : null;
   }
+  const query = user.role === 'admin'
+    ? 'SELECT id FROM ledger_uploads ORDER BY upload_date DESC, id DESC LIMIT 1'
+    : 'SELECT id FROM ledger_uploads WHERE uploaded_by = ? ORDER BY upload_date DESC, id DESC LIMIT 1';
+  const params = user.role === 'admin' ? [] : [user.id];
   const [rows] = await pool.query(
-    'SELECT id FROM ledger_uploads WHERE uploaded_by = ? ORDER BY upload_date DESC LIMIT 1',
-    [userId]
+    query,
+    params
   );
   return rows.length > 0 ? rows[0].id : null;
 }
 
 app.get('/api/dashboard/stats', authenticateToken, async (req, res) => {
   try {
-    const uploadId = await getActiveUploadId(req.user.id, req.query.upload_id);
+    await analyticsSchemaReady;
+    const uploadId = await getActiveUploadId(req.user, req.query.upload_id);
     if (!uploadId) {
       return res.json({
         totalStudents: 0,
         passPercentage: 0,
         passedStudents: 0,
         failedStudents: 0,
+        unknownStudents: 0,
         atktCount: 0,
-        collegeTopper: null
+        collegeTopper: null,
+        semester: null,
+        academicYear: null,
+        examinationSession: null
       });
     }
 
@@ -430,9 +635,14 @@ app.get('/api/dashboard/stats', authenticateToken, async (req, res) => {
       totalStudents: u.total_students,
       passedStudents: u.pass_count,
       failedStudents: u.fail_count,
+      unknownStudents: u.unknown_count || 0,
       passPercentage: passPerc,
       atktCount: 0,
-      collegeTopper: topper
+      collegeTopper: topper,
+      semester: u.semester,
+      academicYear: u.academic_year,
+      examinationSession: u.examination_session,
+      semesterConfidence: u.semester_confidence
     });
 
   } catch (error) {
@@ -442,7 +652,7 @@ app.get('/api/dashboard/stats', authenticateToken, async (req, res) => {
 
 app.get('/api/analysis/branch', authenticateToken, async (req, res) => {
   try {
-    const uploadId = await getActiveUploadId(req.user.id, req.query.upload_id);
+    const uploadId = await getActiveUploadId(req.user, req.query.upload_id);
     if (!uploadId) return res.json([]);
 
     const [branchStats] = await pool.query(
@@ -489,14 +699,40 @@ app.get('/api/analysis/branch', authenticateToken, async (req, res) => {
 
 app.get('/api/analysis/failed', authenticateToken, async (req, res) => {
   try {
-    const uploadId = await getActiveUploadId(req.user.id, req.query.upload_id);
+    const uploadId = await getActiveUploadId(req.user, req.query.upload_id);
+    if (!uploadId) return res.json([]);
+
+    const [rows] = await pool.query(
+      `SELECT s.id, s.seat_no, s.name, b.name AS branch, s.sgpa,
+              sub.name AS subject_name, sub.code AS subject_code
+       FROM students s JOIN marks m ON m.student_id = s.id
+       JOIN subjects sub ON sub.id = m.subject_id
+       LEFT JOIN branches b ON b.id = s.branch_id
+       WHERE s.upload_id = ? AND UPPER(TRIM(m.grade)) = 'F'
+       ORDER BY s.name, s.seat_no, sub.name, sub.code`, [uploadId]
+    );
+    const students = new Map();
+    for (const { subject_name, subject_code, id, ...student } of rows) {
+      if (!students.has(id)) students.set(id, { ...student, status: 'Fail', subjects: [] });
+      students.get(id).subjects.push({ name: subject_name, code: subject_code });
+    }
+    res.json([...students.values()].sort((a, b) => b.subjects.length - a.subjects.length));
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/analysis/merit', authenticateToken, async (req, res) => {
+  try {
+    const uploadId = await getActiveUploadId(req.user, req.query.upload_id);
     if (!uploadId) return res.json([]);
 
     const [rows] = await pool.query(
       `SELECT s.seat_no, s.name, b.name as branch, s.sgpa, s.status 
        FROM students s
        LEFT JOIN branches b ON s.branch_id = b.id
-       WHERE s.upload_id = ? AND s.status = 'Fail'`,
+       WHERE s.upload_id = ?
+       ORDER BY s.sgpa DESC, s.name, s.seat_no LIMIT 50`,
       [uploadId]
     );
 
@@ -506,21 +742,237 @@ app.get('/api/analysis/failed', authenticateToken, async (req, res) => {
   }
 });
 
-app.get('/api/analysis/merit', authenticateToken, async (req, res) => {
+app.get('/api/analysis/subject-rankings', authenticateToken, async (req, res) => {
   try {
-    const uploadId = await getActiveUploadId(req.user.id, req.query.upload_id);
+    await analyticsSchemaReady;
+    const uploadId = await getActiveUploadId(req.user, req.query.upload_id);
+    if (!uploadId) return res.json([]);
+    const [rows] = await pool.query(
+      `SELECT sub.id, sub.name AS subject, sub.code, b.name AS branch,
+              s.seat_no, s.name, m.marks_obtained AS marks, m.max_marks AS maximum,
+              UPPER(TRIM(m.grade)) AS grade
+       FROM students s JOIN marks m ON m.student_id = s.id
+       JOIN subjects sub ON sub.id = m.subject_id
+       LEFT JOIN branches b ON b.id = sub.branch_id
+       WHERE s.upload_id = ?
+       ORDER BY sub.name, sub.code, sub.id, m.marks_obtained DESC, s.name, s.seat_no`, [uploadId]
+    );
+    const subjects = new Map();
+    for (const { id, subject, code, branch, ...student } of rows) {
+      if (!subjects.has(id)) subjects.set(id, { id, name: subject, code, branch, students: [] });
+      const list = subjects.get(id).students;
+      const previous = list[list.length - 1];
+      const rank = previous && previous.marks === student.marks ? previous.rank : list.length + 1;
+      list.push({ ...student, rank: student.marks === null ? null : rank });
+    }
+    res.json([...subjects.values()]);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/analysis/subjects', authenticateToken, async (req, res) => {
+  try {
+    await analyticsSchemaReady;
+    const uploadId = await getActiveUploadId(req.user, req.query.upload_id);
     if (!uploadId) return res.json([]);
 
     const [rows] = await pool.query(
-      `SELECT s.seat_no, s.name, b.name as branch, s.sgpa, s.status 
-       FROM students s
-       LEFT JOIN branches b ON s.branch_id = b.id
-       WHERE s.upload_id = ?
-       ORDER BY s.sgpa DESC LIMIT 50`,
-      [uploadId]
+      `SELECT sub.id, sub.code, sub.name,
+              COUNT(m.id) AS total_records,
+              SUM(CASE WHEN m.status = 'Pass' THEN 1 ELSE 0 END) AS passed_students,
+              SUM(CASE WHEN m.status = 'Fail' THEN 1 ELSE 0 END) AS failed_students,
+              SUM(CASE WHEN m.status = 'Unknown' THEN 1 ELSE 0 END) AS unknown_students
+       FROM marks m
+       JOIN subjects sub ON sub.id = m.subject_id
+       JOIN students st ON st.id = m.student_id
+       WHERE st.upload_id = ? OR m.ledger_id = ?
+       GROUP BY sub.id, sub.code, sub.name
+       HAVING total_records > 0
+       ORDER BY sub.name`,
+      [uploadId, uploadId]
     );
 
-    res.json(rows);
+    res.json(rows.map(row => {
+      const total = Number(row.total_records || 0);
+      const passed = Number(row.passed_students || 0);
+      const failed = Number(row.failed_students || 0);
+      const unknown = Number(row.unknown_students || 0);
+      return {
+        subject_code: row.code,
+        subject_name: row.name,
+        total_students: total,
+        passed_students: passed,
+        failed_students: failed,
+        unknown_students: unknown,
+        fail_percentage: total > 0 ? Number(((failed / total) * 100).toFixed(1)) : 0,
+        pass_percentage: total > 0 ? Number(((passed / total) * 100).toFixed(1)) : 0
+      };
+    }));
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/ledger/details', authenticateToken, async (req, res) => {
+  try {
+    await analyticsSchemaReady;
+    const uploadId = await getActiveUploadId(req.user, req.query.upload_id);
+    if (!uploadId) return res.json(null);
+    const [rows] = await pool.query('SELECT * FROM ledger_uploads WHERE id = ?', [uploadId]);
+    if (rows.length === 0) return res.status(404).json({ error: 'Ledger not found' });
+    const ledger = rows[0];
+    if (!['detected', 'manual'].includes(ledger.semester_confidence)) {
+      ledger.semester = null;
+      ledger.academic_year = null;
+      ledger.examination_session = null;
+    }
+    res.json(ledger);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/analysis/semester-progress', authenticateToken, async (req, res) => {
+  try {
+    await analyticsSchemaReady;
+    const query = req.user.role === 'admin'
+      ? "SELECT * FROM ledger_uploads WHERE semester IS NOT NULL AND semester_confidence IN ('detected', 'manual') ORDER BY CAST(semester AS UNSIGNED), academic_year, upload_date DESC, id DESC"
+      : "SELECT * FROM ledger_uploads WHERE uploaded_by = ? AND semester IS NOT NULL AND semester_confidence IN ('detected', 'manual') ORDER BY CAST(semester AS UNSIGNED), academic_year, upload_date DESC, id DESC";
+    const params = req.user.role === 'admin' ? [] : [req.user.id];
+    const [rows] = await pool.query(query, params);
+    const distinctSemesters = new Map();
+    for (const row of rows) {
+      const key = `${row.semester}:${row.academic_year || ''}`;
+      if (!distinctSemesters.has(key)) distinctSemesters.set(key, row);
+    }
+    const progressRows = [...distinctSemesters.values()]
+      .sort((a, b) => Number(a.semester) - Number(b.semester));
+
+    if (progressRows.length < 2) {
+      return res.json({ has_progress: false, message: 'Upload additional semester ledgers to view academic progress.', semesters: [] });
+    }
+
+    const semesters = [];
+    for (const row of progressRows) {
+      const [sgpaRows] = await pool.query(
+        `SELECT AVG(sgpa) AS avg_sgpa
+         FROM students
+         WHERE upload_id = ? AND sgpa IS NOT NULL AND sgpa BETWEEN 0 AND 10`,
+        [row.id]
+      );
+      semesters.push({
+        ledger_id: row.id,
+        semester: `Semester ${row.semester}${row.academic_year ? ` · ${row.academic_year}` : ''}`,
+        academic_year: row.academic_year,
+        total_students: row.total_students,
+        passed_students: row.pass_count,
+        failed_students: row.fail_count,
+        pass_percentage: row.total_students > 0
+          ? Number(((row.pass_count / row.total_students) * 100).toFixed(1))
+          : 0,
+        average_sgpa: sgpaRows[0].avg_sgpa == null
+          ? null
+          : Number(Number(sgpaRows[0].avg_sgpa).toFixed(2))
+      });
+    }
+    res.json({ has_progress: true, semesters });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/analysis/semester-comparison', authenticateToken, async (req, res) => {
+  try {
+    await analyticsSchemaReady;
+    const rawLedgerIds = typeof req.query.ledger_ids === 'string' ? req.query.ledger_ids : '';
+    const requested = rawLedgerIds.split(',')
+      .filter(value => /^\d+$/.test(value))
+      .map(value => Number(value))
+      .filter(value => Number.isSafeInteger(value) && value > 0);
+    if (requested.length > 20) {
+      return res.status(400).json({ error: 'Compare at most 20 ledgers at a time.' });
+    }
+    let ledgerIds = requested;
+    if (ledgerIds.length === 0) {
+      const [latest] = await pool.query(
+        req.user.role === 'admin'
+          ? "SELECT id FROM ledger_uploads WHERE semester IS NOT NULL AND semester_confidence IN ('detected', 'manual') ORDER BY upload_date DESC, id DESC"
+          : "SELECT id FROM ledger_uploads WHERE uploaded_by = ? AND semester IS NOT NULL AND semester_confidence IN ('detected', 'manual') ORDER BY upload_date DESC, id DESC",
+        req.user.role === 'admin' ? [] : [req.user.id]
+      );
+      ledgerIds = latest.map(row => row.id);
+    }
+
+    if (ledgerIds.length === 0) return res.json([]);
+    const placeholders = ledgerIds.map(() => '?').join(',');
+    const ownershipClause = req.user.role === 'admin' ? '' : ' AND l.uploaded_by = ?';
+    const queryParams = req.user.role === 'admin' ? ledgerIds : [...ledgerIds, req.user.id];
+    const [rows] = await pool.query(
+      `SELECT l.*, AVG(st.sgpa) AS average_sgpa
+       FROM ledger_uploads l
+       LEFT JOIN students st ON st.upload_id = l.id AND st.sgpa IS NOT NULL AND st.sgpa BETWEEN 0 AND 10
+       WHERE l.id IN (${placeholders}) AND l.semester_confidence IN ('detected', 'manual')${ownershipClause}
+       GROUP BY l.id
+       ORDER BY CAST(l.semester AS UNSIGNED), l.academic_year, l.upload_date DESC, l.id DESC`,
+      queryParams
+    );
+
+    const distinctRows = new Map();
+    for (const row of rows) {
+      const key = `${row.semester}:${row.academic_year || ''}`;
+      if (!distinctRows.has(key)) distinctRows.set(key, row);
+    }
+
+    res.json([...distinctRows.values()].map(row => ({
+      ledger_id: row.id,
+      filename: row.filename,
+      semester: `Semester ${row.semester}${row.academic_year ? ` · ${row.academic_year}` : ''}`,
+      academic_year: row.academic_year,
+      total_students: row.total_students,
+      passed_students: row.pass_count,
+      failed_students: row.fail_count,
+      pass_percentage: row.total_students > 0
+        ? Number(((row.pass_count / row.total_students) * 100).toFixed(1))
+        : 0,
+      average_sgpa: row.average_sgpa == null ? null : Number(Number(row.average_sgpa).toFixed(2))
+    })));
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/students/:prn/progress', authenticateToken, async (req, res) => {
+  try {
+    await analyticsSchemaReady;
+    const prn = req.params.prn.trim();
+    if (!prn) return res.status(400).json({ error: 'PRN is required' });
+
+    const ownershipClause = req.user.role === 'admin' ? '' : ' AND l.uploaded_by = ?';
+    const [rows] = await pool.query(
+      `SELECT l.id AS ledger_id, l.semester, l.academic_year,
+              st.name, st.seat_no, st.sgpa, st.status
+       FROM students st
+       JOIN ledger_uploads l ON l.id = st.upload_id
+       WHERE st.prn = ? AND l.semester_confidence IN ('detected', 'manual')${ownershipClause}
+       ORDER BY CAST(l.semester AS UNSIGNED), l.academic_year, l.upload_date, l.id`,
+      req.user.role === 'admin' ? [prn] : [prn, req.user.id]
+    );
+    const terms = new Map();
+    for (const row of rows) terms.set(`${row.semester}:${row.academic_year || ''}`, row);
+    res.json({
+      prn,
+      has_progress: terms.size > 1,
+      records: [...terms.values()].map(row => ({
+        ledger_id: row.ledger_id,
+        semester: `Semester ${row.semester}${row.academic_year ? ` · ${row.academic_year}` : ''}`,
+        academic_year: row.academic_year,
+        name: row.name,
+        seat_no: row.seat_no,
+        sgpa: row.sgpa,
+        status: row.status
+      }))
+    });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
