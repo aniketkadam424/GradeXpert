@@ -3,6 +3,7 @@ from flask_cors import CORS
 import os
 import re
 import tempfile
+from co_components import component_rows
 from ledger_parser import (
     extract_text_horizontal,
     detect_ledger_metadata,
@@ -46,6 +47,11 @@ def parse_ledger():
         full_text = extract_text_horizontal(temp_pdf_path)
         metadata = detect_ledger_metadata(full_text)
         students = parse_sppu_ledger(temp_pdf_path)
+        ledger_components = component_rows(full_text)
+        for student in students:
+            by_code = ledger_components.get(student["seat_no"].upper(), {})
+            for subject in student["subjects_list"]:
+                subject["external"] = by_code.get(subject["subject_code"].upper(), {})
         
         excel_filename = f"report_{upload_id}.xlsx"
         excel_path = os.path.join(GENERATED_DIR, excel_filename)

@@ -564,7 +564,7 @@ export default function App() {
                     <BarChart data={subjectAnalysis} margin={{ top: 20, right: 20, bottom: 8, left: 0 }}>
                       <defs>
                         <linearGradient id="subject-pass-fill" x2="0" y2="1">
-                          <stop stopColor="var(--success)" />
+                          <stop stopColor="var(--bar-pass-light)" />
                           <stop offset="100%" stopColor="var(--bar-pass-base)" />
                         </linearGradient>
                         <linearGradient id="subject-fail-fill" x2="0" y2="1">
@@ -648,7 +648,7 @@ export default function App() {
                           <Tooltip />
                           <Legend />
                           <Bar yAxisId="count" dataKey="total_students" name="Total students" fill="var(--primary)" />
-                          <Bar yAxisId="count" dataKey="passed_students" name="Passed" fill="var(--success)" />
+                          <Bar yAxisId="count" dataKey="passed_students" name="Passed" fill="var(--bar-pass-base)" />
                           <Bar yAxisId="count" dataKey="failed_students" name="Failed" fill="var(--error)" />
                           <Line yAxisId="percent" type="monotone" dataKey="pass_percentage" name="Pass percentage" stroke="var(--primary)" strokeWidth={2} />
                           <Line yAxisId="sgpa" type="monotone" dataKey="average_sgpa" name="Average SGPA" stroke="var(--indigo)" strokeWidth={2} connectNulls />
@@ -958,7 +958,8 @@ export default function App() {
         )}
         {activeTab === 'attainment' && (
           <COAttainment
-            isDemo={!token}
+            key={activeUploadId}
+            ledgerId={activeUploadId} token={token} apiBase={API_BASE} subjects={subjectRankings}
             institutionName={user?.institute || ''}
             departmentName={user?.branch || ''}
           />

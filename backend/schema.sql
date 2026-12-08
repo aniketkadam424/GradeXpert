@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS marks (
   id INT AUTO_INCREMENT PRIMARY KEY,
   student_id INT NOT NULL,
   subject_id INT NOT NULL,
+  external_components JSON NULL,
   marks_obtained FLOAT NULL,
   max_marks FLOAT DEFAULT 100.0,
   grade VARCHAR(5),

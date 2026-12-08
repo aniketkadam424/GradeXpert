@@ -1,4 +1,5 @@
 import express from 'express';
+import { calculateCO, prepareSubject } from './coAttainment.js';
 import cors from 'cors';
 import multer from 'multer';
 import dotenv from 'dotenv';
@@ -19,6 +20,7 @@ const app = express();
 const upload = multer({ dest: path.join(__dirname, 'uploads') });
 
 app.use(cors());
+app.use('/api/ledgers', express.json({ limit: '8mb' }));
 app.use(express.json());
 
 const uploadsDir = path.join(__dirname, 'uploads');
@@ -113,6 +115,7 @@ async function ensureAnalyticsSchema() {
   await ensureColumn('ledger_uploads', 'unknown_count', 'INT DEFAULT 0');
   await ensureColumn('subjects', 'code', 'VARCHAR(50) NULL');
   await ensureColumn('students', 'prn', 'VARCHAR(50) NULL');
+  await ensureColumn('marks', 'external_components', 'JSON NULL');
   await ensureColumn('marks', 'status', "VARCHAR(20) DEFAULT 'Unknown'");
   await ensureColumn('marks', 'ledger_id', 'INT NULL');
   const [marksColumns] = await pool.query(
@@ -469,12 +472,12 @@ app.post('/api/upload', authenticateToken, upload.single('ledger'), async (req, 
 
         await connection.query(
           `INSERT INTO marks
-           (student_id, subject_id, marks_obtained, max_marks, grade, status, ledger_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
+           (student_id, subject_id, marks_obtained, max_marks, grade, status, ledger_id, external_components)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
            ON DUPLICATE KEY UPDATE
              marks_obtained = VALUES(marks_obtained), max_marks = VALUES(max_marks),
-             grade = VALUES(grade), status = VALUES(status), ledger_id = VALUES(ledger_id)`,
-          [studentId, subjectId, marksObtained, maxMarks, grade || null, resultStatus, uploadId]
+             grade = VALUES(grade), status = VALUES(status), ledger_id = VALUES(ledger_id), external_components = VALUES(external_components)`,
+          [studentId, subjectId, marksObtained, maxMarks, grade || null, resultStatus, uploadId, JSON.stringify(sub.external || {})]
         );
       }
     }
@@ -769,6 +772,29 @@ app.get('/api/analysis/subject-rankings', authenticateToken, async (req, res) =>
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
+});
+
+async function loadCOSubject(req, res, next) {
+  try {
+    await analyticsSchemaReady;
+    const id = await getActiveUploadId(req.user, req.params.ledger);
+    if (!id) return res.status(404).json({ error: 'Ledger unavailable.' });
+    const [rows] = await pool.query(
+      `SELECT sub.name AS subjectName, s.seat_no, s.name, m.external_components
+       FROM marks m JOIN students s ON m.student_id = s.id JOIN subjects sub ON m.subject_id = sub.id
+       WHERE s.upload_id = ? AND sub.code = ?`, [id, req.params.code]);
+    if (!rows.length) return res.status(404).json({ error: 'This subject code was not found in the selected ledger.' });
+    req.coSubject = prepareSubject(rows, req.params.code);
+    next();
+  } catch (error) { res.status(422).json({ error: error.message }); }
+}
+
+const coPath = '/api/ledgers/:ledger/subjects/:code/attainment';
+app.get(coPath, authenticateToken, loadCOSubject, (req, res) => res.json(req.coSubject));
+app.post(coPath, authenticateToken, loadCOSubject, (req, res) => {
+  try {
+    res.json(calculateCO(req.body.configuration, req.body.records, req.coSubject));
+  } catch (error) { res.status(422).json({ error: error.message }); }
 });
 
 app.get('/api/analysis/subjects', authenticateToken, async (req, res) => {
